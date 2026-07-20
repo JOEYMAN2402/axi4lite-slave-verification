@@ -1,28 +1,32 @@
 # AXI4-Lite Slave — Design & Verification
 
-A parameterized AXI4-Lite slave with a 4-register map, verified with a
-self-checking directed testbench achieving 20/20 tests passing, 0 failures.
-UVM verification environment in progress.
+A parameterized AXI4-Lite slave with a 4-register map, verified with both
+a self-checking directed testbench (20/20 PASS) and a complete UVM verification
+environment (30/30 scoreboard checks, 0 failures).
 
 ## Overview
 
 | | |
 |---|---|
 | **Protocol** | AXI4-Lite (ARM AMBA) |
-| **Language** | Verilog HDL |
-| **Simulator** | Icarus Verilog 12.0 (via EDA Playground) |
-| **Test result** | 20/20 PASS, 0 FAIL |
+| **Language** | Verilog HDL (design), SystemVerilog/UVM (verification) |
+| **Simulator** | Cadence Xcelium 25.03 (UVM), Icarus Verilog 12.0 (directed) |
+| **Directed testbench** | 20/20 PASS, 0 FAIL |
+| **UVM environment** | 30/30 scoreboard checks, 0 errors, 0 warnings, 0 fatals |
 | **Parameters** | DATA_WIDTH (default 32 bits), ADDR_WIDTH (default 4 bits) |
 
 ## Repository structure
 
 ```
 ├── src/
-│   └── axi4lite_slave.v      # AXI4-Lite slave design
+│   └── axi4lite_slave.v      # AXI4-Lite slave design (Verilog)
 ├── tb/
 │   └── tb_axi4lite_slave.v   # Self-checking directed testbench
+├── uvm/
+│   ├── axi_uvm_merged.sv     # Complete UVM environment (all components merged)
+│   └── tb_top_xcelium.sv     # Top-level testbench for Cadence Xcelium
 ├── sim/
-│   └── axi_waveform.png      # EPWave simulation waveform
+│   └── axi_waveform.png      # EPWave simulation waveform (directed testbench)
 └── README.md
 ```
 
@@ -108,7 +112,84 @@ Key behaviors visible:
 - `counter` incrementing correctly on each read
 - `reg0` and `reg1` updating independently
 
-## Test coverage (20/20 PASS)
+## UVM Verification Environment
+
+The `uvm/` folder contains a complete SystemVerilog/UVM verification environment
+built on top of the directed testbench, following the standard UVM methodology.
+
+### Architecture
+
+```
+test
+└── env
+    ├── write_agent (UVM_ACTIVE)
+    │   ├── write_driver      (drives AW + W channels, collects B response)
+    │   ├── write_monitor     (observes AW + W + B, broadcasts via TLM analysis port)
+    │   └── write_sequencer
+    ├── read_agent (UVM_ACTIVE)
+    │   ├── read_driver       (drives AR channel, collects R response)
+    │   ├── read_monitor      (observes AR + R, broadcasts via TLM analysis port)
+    │   └── read_sequencer
+    └── scoreboard            (reference model, checks all reads via TLM exports)
+```
+
+### Key design decisions
+
+**Separate write and read agents** — AXI4-Lite's write and read paths are
+genuinely independent, so using separate agents with separate sequencers
+matches the protocol's actual architecture rather than forcing sequential
+handling through one driver.
+
+**Monitor → Scoreboard only (never Driver → Scoreboard)** — the scoreboard
+receives transactions only from monitors (what actually happened on the bus),
+never from drivers (what was intended). This ensures the reference model stays
+accurate to real DUT behavior, not to the testbench's intentions. A driver
+reporting its own transactions to the scoreboard would hide bugs where the DUT
+silently ignores or mishandles a transaction.
+
+**Plain virtual interface (no clocking blocks)** — initial implementation used
+SystemVerilog clocking blocks with modports, which caused deadlocks in Cadence
+Xcelium due to clocking block output delay timing. Switched to direct signal
+access via plain `virtual axi4lite_if`, which is more straightforward and
+equally correct for this design.
+
+### UVM test scenarios (30/30 scoreboard checks)
+
+1. Write known values to REG0 and REG1, read back and verify
+2. Write to STATUS (read-only) — scoreboard verifies SLVERR response
+3. Write to COUNTER (read-only) — scoreboard verifies SLVERR response
+4. Read STATUS — scoreboard verifies CAFE_1234
+5. Read COUNTER three times — scoreboard verifies 0, 1, 2
+6. Randomized writes (8 transactions) — scoreboard tracks and verifies all
+7. Randomized reads (8 transactions) — scoreboard verifies against reference model
+8. Overwrite REG0 and REG1, read back — scoreboard verifies updated values
+
+### UVM simulation result
+
+```
+========================================
+SCOREBOARD SUMMARY
+PASS: 30
+FAIL: 0
+ALL CHECKS PASSED
+========================================
+
+** Report counts by severity
+UVM_INFO    : 94
+UVM_WARNING :  0
+UVM_ERROR   :  0
+UVM_FATAL   :  0
+```
+
+### How to run UVM environment
+
+1. Go to [edaplayground.com](https://edaplayground.com)
+2. Select **Cadence Xcelium 25.03**
+3. Design tab: paste `src/axi4lite_slave.v` then `uvm/axi_uvm_merged.sv`
+4. Testbench tab: paste `uvm/tb_top_xcelium.sv`
+5. Top module: `tb_top` → Click **Run**
+
+## Directed testbench coverage (20/20 PASS)
 
 | Test | Scenario |
 |---|---|
@@ -120,46 +201,31 @@ Key behaviors visible:
 | T6: COUNTER protection | Write returns SLVERR, counter continues incrementing |
 | T7: Register independence | REG0 and REG1 hold independent values |
 
-## Debugging story — testbench expectation vs correct slave behavior
+## Debugging stories
 
-During initial testing, T1 failed with:
-```
-FAIL: awready deasserted after reset
-```
+### Testbench expectation vs correct slave behavior (directed testbench)
 
-The testbench expected `awready = 0` immediately after reset. But on the very
-first clock edge after `aresetn` deasserts, the slave correctly raises
-`awready = 1` — signaling it is ready to accept a write address.
+During initial testing, T1 failed with `awready deasserted after reset`.
+The testbench expected `awready = 0` immediately after reset, but the slave
+correctly raises `awready = 1` on the first clock edge after reset — signaling
+it is ready to accept a write address. This was a testbench bug, not a design
+bug. The distinction matters: the AXI specification allows awready to be
+asserted at any time, including immediately after reset.
 
-This was a **testbench bug, not a design bug**. An AXI4-Lite slave that
-asserts `awready` immediately after reset is doing the right thing per the
-AXI specification. The test expectation was corrected to verify that `awready`
-asserts after reset, which is the correct behavior.
+### Clocking block deadlock (UVM environment)
 
-This distinction — design bug vs testbench expectation mismatch — is a real,
-common issue in functional verification work.
+The initial UVM driver implementation used SystemVerilog clocking blocks
+(`clocking driver_cb @(posedge aclk)`) with modport connections. On Cadence
+Xcelium, this caused the simulation to start but never progress past the first
+sequence — the clocking block's output delay (#1) created a timing mismatch
+that prevented the AWREADY handshake from completing.
 
-## How to simulate
-
-### EDA Playground
-
-1. Go to [edaplayground.com](https://edaplayground.com)
-2. Paste `src/axi4lite_slave.v` then `tb/tb_axi4lite_slave.v` into the Design tab
-3. Select **Icarus Verilog 12.0**, top module: `tb_axi4lite_slave`
-4. Check **Open EPWave after run** → Click **Run**
-
-### Local simulation
-
-```bash
-iverilog -g2012 -o axi_sim src/axi4lite_slave.v tb/tb_axi4lite_slave.v
-vvp axi_sim
-```
+Fix: replaced clocking block access (`vif.driver_cb.awvalid`) with direct
+signal access (`vif.awvalid`) using a plain `virtual axi4lite_if` handle.
+This removed the timing complexity while maintaining correct RTL simulation
+behavior.
 
 ## Comparison with APB slave project
-
-This project uses the same 4-register map as the
-[APB Slave Verification](https://github.com/JOEYMAN2402/apb-uvm-verification)
-project — intentionally, to highlight the protocol differences:
 
 | Aspect | APB | AXI4-Lite |
 |---|---|---|
@@ -168,10 +234,6 @@ project — intentionally, to highlight the protocol differences:
 | Write response | None (implicit) | Explicit BRESP on B channel |
 | Error signaling | None | SLVERR on B/R channels |
 | Pipelining | Not supported | Address/data decoupled |
-
-APB is simpler and lower overhead — suitable for low-bandwidth peripherals.
-AXI4-Lite adds explicit error responses and decoupled channels, making it
-more suitable for higher-performance register interfaces in modern SoCs.
 
 ## Author
 Saurabh Manerikar — [LinkedIn](https://linkedin.com/in/saurabh-manerikar7b1815263) |
